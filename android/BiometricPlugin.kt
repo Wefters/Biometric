@@ -8,14 +8,17 @@ import androidx.biometric.BiometricManager.Authenticators.DEVICE_CREDENTIAL
 import androidx.biometric.BiometricPrompt
 import androidx.core.content.ContextCompat
 import androidx.fragment.app.FragmentActivity
+import javax.crypto.Cipher
 import org.json.JSONObject
 
-/** Biometric authentication with AndroidX `BiometricPrompt`. */
+/** Biometric authentication with AndroidX `BiometricPrompt`, and secrets only it can unlock. */
 class BiometricPlugin(context: Context, dispatcher: BridgeDispatcher) :
         WefterPlugin(context, dispatcher) {
 
         private val activity: FragmentActivity
                 get() = context as FragmentActivity
+
+        private val secrets = BiometricSecretStore(context)
 
         /**
          * Whether biometrics (or, with `allowDeviceCredential`, the screen lock) can be used. Reasons for
@@ -23,10 +26,10 @@ class BiometricPlugin(context: Context, dispatcher: BridgeDispatcher) :
          */
         @WefterMethod
         fun isAvailable(payload: JSONObject, callback: (Result<Any>) -> Unit) {
-                val allowDeviceCredential = payload.optBoolean("allowDeviceCredential", false)
-                val availability =
-                        BiometricManager.from(activity)
-                                .canAuthenticate(authenticatorsFor(allowDeviceCredential))
+                val authenticators =
+                        if (payload.optBoolean("strongOnly", false)) BIOMETRIC_STRONG
+                        else authenticatorsFor(payload.optBoolean("allowDeviceCredential", false))
+                val availability = BiometricManager.from(activity).canAuthenticate(authenticators)
 
                 if (availability == BiometricManager.BIOMETRIC_SUCCESS) {
                         resolve(callback, JSONObject().put("available", true))
@@ -49,18 +52,123 @@ class BiometricPlugin(context: Context, dispatcher: BridgeDispatcher) :
          */
         @WefterMethod
         fun authenticate(payload: JSONObject, callback: (Result<Any>) -> Unit) {
+                val authenticators = authenticatorsFor(payload.optBoolean("allowDeviceCredential", false))
+                showPrompt(payload, authenticators, null, callback) {
+                        resolve(callback, JSONObject().put("success", true))
+                }
+        }
+
+        /** Shows the prompt, then encrypts `value` and stores it under `key`. */
+        @WefterMethod
+        fun setSecret(payload: JSONObject, callback: (Result<Any>) -> Unit) {
+                val key = validateKey(payload, callback) ?: return
+                val value = payload.opt("value") as? String
+                if (value == null) {
+                        reject(callback, "VALUE_REQUIRED", "A string value is required.")
+                        return
+                }
+                val bytes = value.toByteArray(Charsets.UTF_8)
+                if (bytes.size > MAX_VALUE_LENGTH) {
+                        reject(callback, "VALUE_TOO_LARGE", "Value must not exceed $MAX_VALUE_LENGTH bytes.")
+                        return
+                }
+                // Checked first: the Keystore can't create the key while no biometrics are enrolled.
+                if (!checkAvailable(BIOMETRIC_STRONG, callback)) return
+
+                val cipher =
+                        try {
+                                secrets.encryptCipher(key)
+                        } catch (e: Exception) {
+                                reject(callback, "WRITE_FAILED", e.message ?: "Could not access the secure keystore.")
+                                return
+                        }
+
+                showPrompt(payload, BIOMETRIC_STRONG, cipher, callback) { unlocked ->
+                        try {
+                                secrets.write(key, unlocked!!, bytes)
+                                resolve(callback, JSONObject().put("success", true))
+                        } catch (e: Exception) {
+                                reject(callback, "WRITE_FAILED", e.message ?: "Could not store the secret.")
+                        }
+                }
+        }
+
+        /** Shows the prompt, then decrypts the secret stored under `key`; `null` without a prompt when there is none. */
+        @WefterMethod
+        fun getSecret(payload: JSONObject, callback: (Result<Any>) -> Unit) {
+                val key = validateKey(payload, callback) ?: return
+
+                val cipher =
+                        try {
+                                if (!secrets.isStored(key)) {
+                                        resolve(callback, JSONObject().put("value", JSONObject.NULL))
+                                        return
+                                }
+                                secrets.decryptCipher(key)
+                        } catch (e: Exception) {
+                                reject(callback, "READ_FAILED", e.message ?: "Could not access the secure keystore.")
+                                return
+                        }
+                if (cipher == null) {
+                        secrets.remove(key)
+                        reject(
+                                callback,
+                                "SECRET_INVALIDATED",
+                                "The device's biometrics changed, so the secret can no longer be read."
+                        )
+                        return
+                }
+
+                showPrompt(payload, BIOMETRIC_STRONG, cipher, callback) { unlocked ->
+                        try {
+                                val value = String(secrets.read(key, unlocked!!), Charsets.UTF_8)
+                                resolve(callback, JSONObject().put("value", value))
+                        } catch (e: Exception) {
+                                reject(callback, "READ_FAILED", e.message ?: "Could not read the secret.")
+                        }
+                }
+        }
+
+        /** Whether a secret that can still be decrypted is stored under `key`. */
+        @WefterMethod
+        fun hasSecret(payload: JSONObject, callback: (Result<Any>) -> Unit) {
+                val key = validateKey(payload, callback) ?: return
+                try {
+                        val exists = secrets.isStored(key) && secrets.decryptCipher(key) != null
+                        resolve(callback, JSONObject().put("exists", exists))
+                } catch (e: Exception) {
+                        reject(callback, "READ_FAILED", e.message ?: "Could not access the secure keystore.")
+                }
+        }
+
+        /** Deletes the secret stored under `key` and its encryption key. A missing secret is not an error. */
+        @WefterMethod
+        fun removeSecret(payload: JSONObject, callback: (Result<Any>) -> Unit) {
+                val key = validateKey(payload, callback) ?: return
+                try {
+                        secrets.remove(key)
+                        resolve(callback, JSONObject().put("success", true))
+                } catch (e: Exception) {
+                        reject(callback, "REMOVE_FAILED", e.message ?: "Could not remove the secret.")
+                }
+        }
+
+        /**
+         * Shows the system prompt and calls [onSuccess] once the user is recognised, with [cipher] unlocked by
+         * the secure hardware when one was given. Rejects the call in every other case.
+         */
+        private fun showPrompt(
+                payload: JSONObject,
+                authenticators: Int,
+                cipher: Cipher?,
+                callback: (Result<Any>) -> Unit,
+                onSuccess: (Cipher?) -> Unit
+        ) {
                 val title = payload.optString("title").ifBlank { WefterText.get(context, "biometric.title") }
                 val subtitle = payload.optString("subtitle", "").takeIf { it.isNotBlank() }
                 val cancelText = payload.optString("cancelText").ifBlank { WefterText.get(context, "dialog.cancel") }
-                val allowDeviceCredential = payload.optBoolean("allowDeviceCredential", false)
-                val authenticators = authenticatorsFor(allowDeviceCredential)
 
-                val availability = BiometricManager.from(activity).canAuthenticate(authenticators)
-                if (availability != BiometricManager.BIOMETRIC_SUCCESS) {
-                        val (code, message) = describeUnavailable(availability)
-                        reject(callback, code, message)
-                        return
-                }
+                if (!checkAvailable(authenticators, callback)) return
 
                 activity.runOnUiThread {
                         val executor = ContextCompat.getMainExecutor(activity)
@@ -70,7 +178,7 @@ class BiometricPlugin(context: Context, dispatcher: BridgeDispatcher) :
                                         override fun onAuthenticationSucceeded(
                                                 result: BiometricPrompt.AuthenticationResult
                                         ) {
-                                                resolve(callback, JSONObject().put("success", true))
+                                                onSuccess(result.cryptoObject?.cipher)
                                         }
 
                                         override fun onAuthenticationError(
@@ -125,13 +233,37 @@ class BiometricPlugin(context: Context, dispatcher: BridgeDispatcher) :
                                         .apply { subtitle?.let { setSubtitle(it) } }
                                         .setAllowedAuthenticators(authenticators)
 
-                        if (!allowDeviceCredential) {
+                        if ((authenticators and DEVICE_CREDENTIAL) == 0) {
                                 builder.setNegativeButtonText(cancelText)
                         }
 
-                        BiometricPrompt(activity, executor, promptCallback)
-                                .authenticate(builder.build())
+                        val prompt = BiometricPrompt(activity, executor, promptCallback)
+                        if (cipher == null) prompt.authenticate(builder.build())
+                        else prompt.authenticate(builder.build(), BiometricPrompt.CryptoObject(cipher))
                 }
+        }
+
+        /** Whether [authenticators] can be used now. Rejects the call when they can't. */
+        private fun checkAvailable(authenticators: Int, callback: (Result<Any>) -> Unit): Boolean {
+                val availability = BiometricManager.from(activity).canAuthenticate(authenticators)
+                if (availability == BiometricManager.BIOMETRIC_SUCCESS) return true
+                val (code, message) = describeUnavailable(availability)
+                reject(callback, code, message)
+                return false
+        }
+
+        /** The trimmed `key` from the payload, or `null` after rejecting the call when it is missing or too long. */
+        private fun validateKey(payload: JSONObject, callback: (Result<Any>) -> Unit): String? {
+                val key = (payload.opt("key") as? String)?.trim().orEmpty()
+                if (key.isEmpty()) {
+                        reject(callback, "KEY_REQUIRED", "A non-empty key is required.")
+                        return null
+                }
+                if (key.length > MAX_KEY_LENGTH) {
+                        reject(callback, "KEY_TOO_LONG", "Key must not exceed $MAX_KEY_LENGTH characters.")
+                        return null
+                }
+                return key
         }
 
         /** The authenticator types to allow. */
@@ -160,4 +292,9 @@ class BiometricPlugin(context: Context, dispatcher: BridgeDispatcher) :
                                         "Biometric authentication is not supported on this device."
                         else -> "UNAVAILABLE" to "Biometric authentication is not available."
                 }
+
+        private companion object {
+                const val MAX_KEY_LENGTH = 255
+                const val MAX_VALUE_LENGTH = 8192
+        }
 }

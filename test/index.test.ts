@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { installMockBridge, uninstallMockBridge } from "@wefterjs/core/testing";
 import { WefterBridgeError } from "@wefterjs/core";
 import { Biometric } from "../src/index.js";
@@ -82,5 +82,73 @@ describe("Biometric.authenticate", () => {
       code: "MOCK_ERROR",
       message: "Authentication was canceled",
     });
+  });
+});
+
+describe("Biometric secrets", () => {
+  /** A bridge that records calls and answers each with `results[method]`. */
+  function recordCalls(results: Record<string, unknown>) {
+    const calls: Array<[string, unknown]> = [];
+    installMockBridge({
+      biometric: (method, payload) => {
+        calls.push([method, payload]);
+        return results[method];
+      },
+    });
+    return calls;
+  }
+
+  it("stores a secret, without leaking timeoutMs into the payload", async () => {
+    const calls = recordCalls({ setSecret: { success: true } });
+
+    const result = await Biometric.setSecret({ key: "session", value: "s3cret", title: "Turn on", timeoutMs: 5000 });
+
+    expect(result).toEqual({ success: true });
+    expect(calls).toEqual([["setSecret", { key: "session", value: "s3cret", title: "Turn on" }]]);
+  });
+
+  it("returns the stored secret, or null when there is none", async () => {
+    const calls = recordCalls({ getSecret: { value: "s3cret" } });
+    expect(await Biometric.getSecret({ key: "session", title: "Unlock" })).toEqual({ value: "s3cret" });
+    expect(calls).toEqual([["getSecret", { key: "session", title: "Unlock" }]]);
+
+    recordCalls({ getSecret: { value: null } });
+    expect(await Biometric.getSecret({ key: "session" })).toEqual({ value: null });
+  });
+
+  it("checks and removes a secret by key", async () => {
+    const calls = recordCalls({ hasSecret: { exists: true }, removeSecret: { success: true } });
+
+    expect(await Biometric.hasSecret({ key: "session" })).toEqual({ exists: true });
+    expect(await Biometric.removeSecret({ key: "session" })).toEqual({ success: true });
+    expect(calls).toEqual([
+      ["hasSecret", { key: "session" }],
+      ["removeSecret", { key: "session" }],
+    ]);
+  });
+
+  it("waits longer than the bridge's default timeout for the user", async () => {
+    vi.useFakeTimers();
+    try {
+      installMockBridge({ biometric: () => new Promise(() => {}) });
+      let settled = false;
+      const pending = Biometric.getSecret({ key: "session" }).catch((error) => {
+        settled = true;
+        return error;
+      });
+
+      await vi.advanceTimersByTimeAsync(59_000);
+      expect(settled).toBe(false);
+      await vi.advanceTimersByTimeAsync(2_000);
+      expect(await pending).toMatchObject({ code: "TIMEOUT" });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("forwards strongOnly in the availability check", async () => {
+    const calls = recordCalls({ isAvailable: { available: true } });
+    await Biometric.isAvailable({ strongOnly: true });
+    expect(calls).toEqual([["isAvailable", { strongOnly: true }]]);
   });
 });
