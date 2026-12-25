@@ -20,6 +20,9 @@ class BiometricPlugin(context: Context, dispatcher: BridgeDispatcher) :
 
         private val secrets = BiometricSecretStore(context)
 
+        /** Whether a prompt is on screen. Used on the main thread only. */
+        private var promptOpen = false
+
         /**
          * Whether biometrics (or, with `allowDeviceCredential`, the screen lock) can be used. Reasons for
          * unavailability are reported in the result rather than as an error.
@@ -156,6 +159,10 @@ class BiometricPlugin(context: Context, dispatcher: BridgeDispatcher) :
         /**
          * Shows the system prompt and calls [onSuccess] once the user is recognised, with [cipher] unlocked by
          * the secure hardware when one was given. Rejects the call in every other case.
+         *
+         * Only one prompt can be open. Android would keep showing the first one and give its result to the
+         * second call, leaving the first without an answer. The second call is rejected rather than replacing
+         * the open prompt, because cancelling a prompt that is still appearing can crash Android 15 itself.
          */
         private fun showPrompt(
                 payload: JSONObject,
@@ -171,6 +178,16 @@ class BiometricPlugin(context: Context, dispatcher: BridgeDispatcher) :
                 if (!checkAvailable(authenticators, callback)) return
 
                 activity.runOnUiThread {
+                        if (promptOpen) {
+                                reject(callback, "PROMPT_OPEN", "Another biometric prompt is already open.")
+                                return@runOnUiThread
+                        }
+                        // In the background Android shows no prompt and never says so, so the call would hang.
+                        if (activity.supportFragmentManager.isStateSaved) {
+                                reject(callback, "USER_CANCELED", "Authentication was canceled")
+                                return@runOnUiThread
+                        }
+
                         val executor = ContextCompat.getMainExecutor(activity)
 
                         val promptCallback =
@@ -178,6 +195,7 @@ class BiometricPlugin(context: Context, dispatcher: BridgeDispatcher) :
                                         override fun onAuthenticationSucceeded(
                                                 result: BiometricPrompt.AuthenticationResult
                                         ) {
+                                                promptOpen = false
                                                 onSuccess(result.cryptoObject?.cipher)
                                         }
 
@@ -185,6 +203,7 @@ class BiometricPlugin(context: Context, dispatcher: BridgeDispatcher) :
                                                 errorCode: Int,
                                                 errString: CharSequence
                                         ) {
+                                                promptOpen = false
                                                 val userInitiated =
                                                         errorCode ==
                                                                 BiometricPrompt
@@ -238,6 +257,7 @@ class BiometricPlugin(context: Context, dispatcher: BridgeDispatcher) :
                         }
 
                         val prompt = BiometricPrompt(activity, executor, promptCallback)
+                        promptOpen = true
                         if (cipher == null) prompt.authenticate(builder.build())
                         else prompt.authenticate(builder.build(), BiometricPrompt.CryptoObject(cipher))
                 }

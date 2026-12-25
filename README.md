@@ -75,6 +75,8 @@ try {
 
 The call resolves with `{ success: true }` upon successful identity confirmation. If the user cancels the prompt, fails too many attempts, or times out, the returned Promise rejects with a `WefterBridgeError`.
 
+Show one prompt at a time. While one is open, another call that needs a prompt rejects with code `PROMPT_OPEN` on Android; on iOS it replaces the open prompt, whose call rejects with `USER_CANCELED`.
+
 ### Store a secret behind biometrics
 
 `authenticate` only tells your JavaScript that the user was recognised. To protect something, such as the token that signs the user in, store it as a secret: it stays encrypted by the device's secure hardware until the user passes a biometric check, so a changed script or a copied file can't skip the prompt.
