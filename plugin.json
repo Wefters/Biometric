@@ -1,20 +1,34 @@
 {
   "name": "biometric",
   "manifestVersion": 1,
-  "wefter": ">=1.0 <2",
-  "platforms": ["android", "ios"],
+  "wefter": ">=1.1 <2",
+  "platforms": [
+    "android",
+    "ios"
+  ],
   "permissions": {
-    "android": ["android.permission.USE_BIOMETRIC"],
+    "android": [
+      "android.permission.USE_BIOMETRIC"
+    ],
     "ios": {
       "NSFaceIDUsageDescription": "Used to verify your identity with Face ID."
     }
   },
   "nativeDependencies": {
     "android": {
-      "gradle": ["androidx.biometric:biometric:1.1.0"]
+      "gradle": [
+        "androidx.biometric:biometric:1.1.0"
+      ]
     }
   },
-  "methods": ["isAvailable", "authenticate", "setSecret", "getSecret", "hasSecret", "removeSecret"],
+  "methods": [
+    "isAvailable",
+    "authenticate",
+    "setSecret",
+    "getSecret",
+    "hasSecret",
+    "removeSecret"
+  ],
   "hooks": [],
   "events": []
 }
